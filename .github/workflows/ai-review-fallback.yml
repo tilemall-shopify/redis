@@ -1,0 +1,129 @@
+# Generated from tilemall-ops/scripts/ai-review-fallback/workflow.yml (Ops #1499).
+name: Codex quota fallback to Claude
+
+on:
+  issue_comment:
+    types: [created, edited]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR requiring fallback (must have an official Codex quota notice)
+        required: true
+      quota_comment_id:
+        description: Numeric ID of the official Codex quota comment
+        required: true
+      expected_head:
+        description: Exact current 40-character PR commit SHA
+        required: true
+      retry:
+        description: Explicitly retry a terminal attempt (may consume Claude quota again)
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  prepare:
+    if: >-
+      github.ref_name == github.event.repository.default_branch &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.pull_request && github.event.comment.user.id == 199175422 &&
+      (contains(github.event.comment.body, 'You have reached your Codex usage limits for code reviews.') ||
+       contains(github.event.comment.body, '<!-- codex-review-state:v1 '))))
+    concurrency:
+      group: ai-review-fallback-${{ github.repository }}-${{ github.event.issue.number || inputs.pr_number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+      statuses: write
+      actions: read
+    outputs:
+      claim: ${{ steps.claim.outputs.claim }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/workflows/ai-review-fallback.cjs
+          sparse-checkout-cone-mode: false
+      - id: claim
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        with:
+          script: await require('./.github/workflows/ai-review-fallback.cjs').prepare({github,context,core});
+
+  review:
+    needs: prepare
+    if: needs.prepare.outputs.claim != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      result: ${{ steps.claude.outputs.result }}
+      digest: ${{ steps.snapshot.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/workflows/ai-review-fallback.cjs
+          sparse-checkout-cone-mode: false
+      - id: snapshot
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          CLAIM: ${{ needs.prepare.outputs.claim }}
+        with:
+          script: await require('./.github/workflows/ai-review-fallback.cjs').snapshot({github,context,core});
+      - name: Download the pinned official Claude executable
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl --fail --silent --show-error --location --retry 3 --max-time 240 \
+            https://downloads.claude.ai/claude-code-releases/2.1.334/linux-x64/claude \
+            --output tm-claude
+          echo '38f89b5acce0c658cd0145adb53b27bcd26fa046f068d858f2df98c9f0467b05  tm-claude' | sha256sum --check --strict
+          chmod 700 tm-claude
+          ./tm-claude --version
+      - id: claude
+        name: Review the complete immutable snapshot without tools or write credentials
+        env:
+          CLAIM: ${{ needs.prepare.outputs.claim }}
+          SNAPSHOT_DIGEST: ${{ steps.snapshot.outputs.digest }}
+          CLAUDE_BINARY: ${{ runner.temp }}/tm-claude
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: node .github/workflows/ai-review-fallback.cjs run
+      - name: Remove task input and provider output
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP/tm-ai-review" "$RUNNER_TEMP/tm-claude"
+
+  publish:
+    needs: [prepare, review]
+    if: always() && needs.prepare.outputs.claim != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+      statuses: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/workflows/ai-review-fallback.cjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          CLAIM: ${{ needs.prepare.outputs.claim }}
+          SNAPSHOT_DIGEST: ${{ needs.review.outputs.digest }}
+          REVIEW_RESULT: ${{ needs.review.outputs.result }}
+        with:
+          script: await require('./.github/workflows/ai-review-fallback.cjs').finalize({github,context,core});
